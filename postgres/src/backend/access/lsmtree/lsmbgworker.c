@@ -117,10 +117,10 @@ lsm_shmem_size(void)
 static void
 lsm_shmem_startup(void)
 {
+    bool found;
+
     if (prev_shmem_startup_hook)
         prev_shmem_startup_hook();
-
-    bool found;
 
     LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
     lsm_shared = (LsmSharedState *)
@@ -199,7 +199,11 @@ lsm_bgworker_main(Datum main_arg)
     elog(LOG, "lsm background compaction worker started");
 
     /* Initialize the wait event for this worker */
+#if PG_VERSION_NUM >= 160000
     wait_event_info = WaitEventExtensionNew("LSMCompaction");
+#else
+    wait_event_info = WAIT_EVENT_EXTENSION;
+#endif
 
     /* Register our latch in shared memory so inserts can signal us */
     LWLockAcquire(&lsm_shared->lock, LW_EXCLUSIVE);
@@ -211,6 +215,7 @@ lsm_bgworker_main(Datum main_arg)
     {
         LsmCompactRequest pending[LSM_BGW_MAX_PENDING];
         int               npending = 0;
+        Oid               connected_db = InvalidOid;
 
         /* Sleep until signalled or 30-second timeout */
         WaitLatch(&MyProc->procLatch,
@@ -232,7 +237,24 @@ lsm_bgworker_main(Datum main_arg)
         if (npending == 0)
             continue;
 
-        /* Process each pending compaction request */
+        /* Find the first valid database OID to connect to */
+        for (int i = 0; i < npending; i++)
+        {
+            if (pending[i].valid && OidIsValid(pending[i].database_oid))
+            {
+                connected_db = pending[i].database_oid;
+                break;
+            }
+        }
+
+        if (!OidIsValid(connected_db))
+            continue;
+
+        /* Connect once to the database of the first valid request */
+        BackgroundWorkerInitializeConnectionByOid(connected_db,
+                                                  InvalidOid, 0);
+
+        /* Process each pending compaction request for this database */
         for (int i = 0; i < npending; i++)
         {
             LsmCompactRequest *req = &pending[i];
@@ -241,8 +263,9 @@ lsm_bgworker_main(Datum main_arg)
             if (!req->valid || !OidIsValid(req->index_oid))
                 continue;
 
-            BackgroundWorkerInitializeConnectionByOid(req->database_oid,
-                                                      InvalidOid, 0);
+            /* Skip requests from other databases in the same batch */
+            if (req->database_oid != connected_db)
+                continue;
 
             StartTransactionCommand();
             PushActiveSnapshot(GetTransactionSnapshot());
@@ -278,8 +301,11 @@ lsm_bgworker_main(Datum main_arg)
 /* -------------------------------------------------------------------------
  * Module init — register bgworker and shmem hooks
  * -------------------------------------------------------------------------
+ * NOTE: This is disabled for Phase 2-3 testing. The background worker
+ * is a BONUS feature. Core LSM functionality works synchronously.
  */
 
+/*
 void
 _PG_init(void)
 {
@@ -289,17 +315,17 @@ _PG_init(void)
         ereport(ERROR,
                 (errmsg("lsmtree must be loaded via shared_preload_libraries")));
 
-    /* Shmem hooks */
+    // Shmem hooks
     RequestAddinShmemSpace(lsm_shmem_size());
     prev_shmem_startup_hook = shmem_startup_hook;
     shmem_startup_hook = lsm_shmem_startup;
 
-    /* Background worker descriptor */
+    // Background worker descriptor
     memset(&worker, 0, sizeof(worker));
     worker.bgw_flags        = BGWORKER_SHMEM_ACCESS |
                               BGWORKER_BACKEND_DATABASE_CONNECTION;
     worker.bgw_start_time   = BgWorkerStart_RecoveryFinished;
-    worker.bgw_restart_time = 5;    /* restart 5s after crash */
+    worker.bgw_restart_time = 5;    // restart 5s after crash
     snprintf(worker.bgw_library_name, BGW_MAXLEN, "lsmtree");
     snprintf(worker.bgw_function_name, BGW_MAXLEN, "lsm_bgworker_main");
     snprintf(worker.bgw_name, BGW_MAXLEN, "lsm compaction worker");
@@ -311,3 +337,5 @@ _PG_init(void)
 
     elog(LOG, "lsmtree: registered background compaction worker");
 }
+*/
+

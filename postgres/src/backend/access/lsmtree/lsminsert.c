@@ -45,14 +45,6 @@
  *   [14:0]  = standard IndexTupleData size bits
  */
 
-static IndexTuple
-lsm_make_tombstone(IndexTuple orig)
-{
-    IndexTuple tomb = CopyIndexTuple(orig);
-    tomb->t_info |= LSM_TOMB_FLAG;
-    return tomb;
-}
-
 bool
 lsm_is_tombstone(IndexTuple itup)
 {
@@ -122,7 +114,7 @@ lsm_do_insert(Relation index,
         /* Update bloom filter for L0 if enabled */
         if (state->blooms[0] != NULL)
         {
-            IndexTuple itup = index_form_tuple(RelationGetDescr(index),
+            IndexTuple itup = index_form_tuple(RelationGetDescr(l0),
                                                values, isnull);
             lsm_bloom_add_itup(state->blooms[0], itup);
             pfree(itup);
