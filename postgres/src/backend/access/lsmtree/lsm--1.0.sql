@@ -13,7 +13,7 @@
 
 CREATE OR REPLACE FUNCTION pg_catalog.lsmhandler(internal)
     RETURNS index_am_handler
-    AS 'MODULE_PATHNAME'
+    AS 'postgres'
     LANGUAGE C;
 
 CREATE ACCESS METHOD lsm
@@ -105,7 +105,7 @@ CREATE OR REPLACE FUNCTION pg_lsm_stats(index_oid oid,
 )
 RETURNS SETOF record
 LANGUAGE C STRICT
-AS 'MODULE_PATHNAME', 'pg_lsm_stats';
+AS 'postgres', 'pg_lsm_stats';
 
 COMMENT ON FUNCTION pg_lsm_stats(oid) IS
     'Return per-level statistics for an LSM index';
@@ -140,7 +140,7 @@ COMMENT ON VIEW pg_lsm_index_stats IS
 CREATE OR REPLACE FUNCTION pg_lsm_force_compact(index_oid oid)
     RETURNS void
     LANGUAGE C STRICT
-    AS 'MODULE_PATHNAME', 'pg_lsm_force_compact';
+    AS 'postgres', 'pg_lsm_force_compact';
 
 COMMENT ON FUNCTION pg_lsm_force_compact(oid) IS
     'Force an immediate full compaction of all levels in the LSM index';
