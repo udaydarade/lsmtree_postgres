@@ -163,9 +163,7 @@ lsm_close_level_rels(LsmState *state)
 Relation
 lsm_create_level_rel(Relation index, int level)
 {
-        // elog(LOG, "lsm_get_state: starting");
     char            name[NAMEDATALEN];
-    IndexInfo      *ii;
     Oid             btree_am_oid;
     Oid             new_index_oid;
     Relation        heap;
@@ -176,19 +174,12 @@ lsm_create_level_rel(Relation index, int level)
 
     /* Get the heap relation this index covers */
     heap_oid = IndexGetRelation(RelationGetRelid(index), false);
-        elog(LOG, "lsm_create_level_rel: heap_oid=%u", heap_oid);
+    elog(LOG, "lsm_create_level_rel: heap_oid=%u", heap_oid);
     heap     = table_open(heap_oid, NoLock);
-        elog(LOG, "lsm_create_level_rel: heap opened");
-
-
-    /* Build an IndexInfo matching the parent LSM index */
-    ii = BuildIndexInfo(index);
-    elog(LOG, "lsm_create_level_rel: IndexInfo built, nattrs=%d", ii->ii_NumIndexAttrs);
+    elog(LOG, "lsm_create_level_rel: heap opened");
 
     /* Find the B-tree access method OID */
-    // btree_am_oid = GetSysCacheOid1(AMNAME, Anum_pg_am_oid,
-    //                                CStringGetDatum("btree"));
-    btree_am_oid = BTREE_AM_OID;  
+    btree_am_oid = BTREE_AM_OID;
     if (!OidIsValid(btree_am_oid))
         elog(ERROR, "lsmtree: btree access method not found");
     elog(LOG, "lsm_create_level_rel: btree_am_oid=%u", btree_am_oid);
@@ -205,6 +196,11 @@ lsm_create_level_rel(Relation index, int level)
      *
      * Use INDEX_CREATE_SKIP_BUILD so the level starts empty.
      * Use INDEX_CREATE_IS_INTERNAL to hide it from pg_stat_user_indexes.
+     *
+     * CRITICAL FIX #3: Removed redundant BuildIndexInfo() call that was
+     * shadowing the ii variable and causing inefficiency. We build a fresh
+     * IndexInfo below specifically tailored for btree, not the LSM-specific
+     * parent index.
      */
     {
         /* Collect operator class OIDs from the parent index */
@@ -214,9 +210,23 @@ lsm_create_level_rel(Relation index, int level)
  * when used to create a btree sub-index. */
 int nattrs = IndexRelationGetNumberOfKeyAttributes(index);
 
+/* CRITICAL FIX: Bounds check and NULL pointer validation */
+if (nattrs > INDEX_MAX_KEYS)
+    elog(ERROR, "lsmtree: too many index attributes (%d > %d max)",
+         nattrs, INDEX_MAX_KEYS);
+
 IndexInfo *ii = makeNode(IndexInfo);
 ii->ii_NumIndexAttrs    = nattrs;
 ii->ii_NumIndexKeyAttrs = nattrs;
+
+/* Validate NULL pointers before multi-level dereference */
+if (index == NULL)
+    elog(ERROR, "lsmtree: index parameter is NULL");
+if (index->rd_index == NULL)
+    elog(ERROR, "lsmtree: index->rd_index is NULL (index metadata not loaded)");
+if (index->rd_index->indkey.values == NULL)
+    elog(ERROR, "lsmtree: indkey.values array is NULL");
+
 for (int i = 0; i < nattrs; i++)
     ii->ii_IndexAttrNumbers[i] = index->rd_index->indkey.values[i];
 ii->ii_Expressions      = NIL;
@@ -243,28 +253,33 @@ Oid  *collations = (Oid *)   palloc(nattrs * sizeof(Oid));
 int16 *colopts   = (int16 *) palloc0(nattrs * sizeof(int16));
 List *colnames   = NIL;
 
-
 Datum         *opclass_options = (Datum *) palloc0(nattrs * sizeof(Datum));
-
 NullableDatum *stattargets     = (NullableDatum *) palloc0(nattrs * sizeof(NullableDatum));
 for (int i = 0; i < nattrs; i++)
     stattargets[i].isnull = true;  /* default stats target for every column */
 
-for (int i = 0; i < nattrs; i++)
+/* HIGH FIX: Use PG_TRY/PG_CATCH to prevent resource leaks on error */
+PG_TRY();
 {
-    Form_pg_attribute attr = TupleDescAttr(RelationGetDescr(index), i);
-    opcids[i]     = GetDefaultOpClass(attr->atttypid, btree_am_oid);
-    collations[i] = attr->attcollation;
-    colnames      = lappend(colnames, makeString(NameStr(attr->attname)));
+    for (int i = 0; i < nattrs; i++)
+    {
+        Form_pg_attribute attr = TupleDescAttr(RelationGetDescr(index), i);
+        opcids[i]     = GetDefaultOpClass(attr->atttypid, btree_am_oid);
+        collations[i] = attr->attcollation;
+        colnames      = lappend(colnames, makeString(NameStr(attr->attname)));
 
-    if (!OidIsValid(opcids[i]))
-        elog(ERROR,
-             "lsmtree: no default btree opclass for column %d type %u",
-             i, attr->atttypid);
-}
+        if (!OidIsValid(opcids[i]))
+            elog(ERROR,
+                 "lsmtree: no default btree opclass for column %d type %u",
+                 i, attr->atttypid);
+    }
 
-elog(LOG, "lsm_create_level_rel: calling index_create, nattrs=%d opcids[0]=%u",
-     nattrs, opcids[0]);
+    /* MEDIUM FIX: Validate rd_rel before dereferencing */
+    if (index->rd_rel == NULL)
+        elog(ERROR, "lsmtree: index->rd_rel is NULL");
+
+    elog(LOG, "lsm_create_level_rel: calling index_create, nattrs=%d opcids[0]=%u",
+         nattrs, opcids[0]);
     new_index_oid = index_create(
         heap,                       /* heapRelation */
         name,                       /* indexRelationName */
@@ -280,17 +295,37 @@ elog(LOG, "lsm_create_level_rel: calling index_create, nattrs=%d opcids[0]=%u",
         opcids,                     /* opclassIds */
         opclass_options,            /* opclassOptions */
         colopts,                    /* coloptions */
-        stattargets,                /* stattargets — new in PG19, pass NULL */
+        stattargets,                /* stattargets — new in PG19 */
         (Datum) 0,                  /* reloptions */
-        INDEX_CREATE_SKIP_BUILD , /* flags */
+        INDEX_CREATE_SKIP_BUILD,    /* flags */
         0,                          /* constr_flags */
         false,                      /* allow_system_table_mods */
         false,                      /* is_internal */
         NULL                        /* constraintId */
     );
-        elog(LOG, "lsm_create_level_rel: index_create returned %u", new_index_oid);
-        pfree(opcids);
-        pfree(colopts);
+    elog(LOG, "lsm_create_level_rel: index_create returned %u", new_index_oid);
+}
+PG_CATCH();
+{
+    /* Clean up on error before re-throwing */
+    pfree(opcids);
+    pfree(collations);
+    pfree(colopts);
+    pfree(opclass_options);
+    pfree(stattargets);
+    list_free_deep(colnames);
+    table_close(heap, NoLock);  /* MEDIUM FIX #8: Close heap on error */
+    PG_RE_THROW();
+}
+PG_END_TRY();
+
+/* Clean up on success */
+pfree(opcids);
+pfree(collations);
+pfree(colopts);
+pfree(opclass_options);
+pfree(stattargets);
+list_free_deep(colnames);
     }
 
     table_close(heap, NoLock);
