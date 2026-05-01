@@ -1,6 +1,6 @@
 /*-------------------------------------------------------------------------
  * lsmbgworker.c
- *   Background worker for asynchronous LSM compaction.  [BONUS FEATURE]
+ *   Background worker for asynchronous LSM compaction
  *
  * Without a background worker, compaction blocks the inserting transaction
  * (synchronous compaction in lsminsert.c).  This worker decouples compaction

@@ -6,12 +6,14 @@
 #include "postgres.h"
 
 #include "access/lsmtree.h"
+#include "access/tableam.h"
 #include "access/nbtree.h"
 #include "access/reloptions.h"
 #include "access/tableam.h"
 #include "access/xloginsert.h"
 #include "catalog/index.h"
 #include "catalog/pg_am.h"
+#include "catalog/pg_am_d.h"
 #include "commands/defrem.h"
 #include "miscadmin.h"
 #include "storage/bufmgr.h"
@@ -20,6 +22,7 @@
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/syscache.h"
+#include "catalog/pg_opclass.h"
 
 /* -------------------------------------------------------------------------
  * lsm_get_metapage
@@ -77,6 +80,7 @@ lsm_update_metapage(Relation index, LsmMetaPageData *new_meta)
 LsmState *
 lsm_get_state(Relation index)
 {
+
     LsmState       *state;
     MemoryContext   old;
     Buffer          mb;
@@ -159,6 +163,7 @@ lsm_close_level_rels(LsmState *state)
 Relation
 lsm_create_level_rel(Relation index, int level)
 {
+        // elog(LOG, "lsm_get_state: starting");
     char            name[NAMEDATALEN];
     IndexInfo      *ii;
     Oid             btree_am_oid;
@@ -171,16 +176,22 @@ lsm_create_level_rel(Relation index, int level)
 
     /* Get the heap relation this index covers */
     heap_oid = IndexGetRelation(RelationGetRelid(index), false);
+        elog(LOG, "lsm_create_level_rel: heap_oid=%u", heap_oid);
     heap     = table_open(heap_oid, NoLock);
+        elog(LOG, "lsm_create_level_rel: heap opened");
+
 
     /* Build an IndexInfo matching the parent LSM index */
     ii = BuildIndexInfo(index);
+    elog(LOG, "lsm_create_level_rel: IndexInfo built, nattrs=%d", ii->ii_NumIndexAttrs);
 
     /* Find the B-tree access method OID */
-    btree_am_oid = GetSysCacheOid1(AMNAME, Anum_pg_am_oid,
-                                   CStringGetDatum("btree"));
+    // btree_am_oid = GetSysCacheOid1(AMNAME, Anum_pg_am_oid,
+    //                                CStringGetDatum("btree"));
+    btree_am_oid = BTREE_AM_OID;  
     if (!OidIsValid(btree_am_oid))
         elog(ERROR, "lsmtree: btree access method not found");
+    elog(LOG, "lsm_create_level_rel: btree_am_oid=%u", btree_am_oid);
 
     /*
      * index_create() parameters (PostgreSQL 15+ signature):
@@ -197,49 +208,87 @@ lsm_create_level_rel(Relation index, int level)
      */
     {
         /* Collect operator class OIDs from the parent index */
-        int         nattrs   = ii->ii_NumIndexAttrs;
-        Oid        *collations = index->rd_indcollation;
-        Oid        *opcids;
-        int16      *colopts;
-        List       *colnames = NIL;
+/* Build a clean IndexInfo for the btree level relation.
+ * Do NOT use BuildIndexInfo(index) — that copies LSM-specific state
+ * (ii_Am, expressions, predicates) that crashes inside index_create
+ * when used to create a btree sub-index. */
+int nattrs = IndexRelationGetNumberOfKeyAttributes(index);
 
-        opcids  = (Oid *)   palloc(nattrs * sizeof(Oid));
-        colopts = (int16 *) palloc(nattrs * sizeof(int16));
+IndexInfo *ii = makeNode(IndexInfo);
+ii->ii_NumIndexAttrs    = nattrs;
+ii->ii_NumIndexKeyAttrs = nattrs;
+for (int i = 0; i < nattrs; i++)
+    ii->ii_IndexAttrNumbers[i] = index->rd_index->indkey.values[i];
+ii->ii_Expressions      = NIL;
+ii->ii_ExpressionsState = NIL;
+ii->ii_Predicate        = NIL;
+ii->ii_PredicateState   = NULL;
+ii->ii_ExclusionOps     = NULL;
+ii->ii_ExclusionProcs   = NULL;
+ii->ii_ExclusionStrats  = NULL;
+ii->ii_Unique           = false;
+ii->ii_NullsNotDistinct = false;
+ii->ii_ReadyForInserts  = true;
+ii->ii_CheckedUnchanged = false;
+ii->ii_IndexUnchanged   = false;
+ii->ii_Concurrent       = false;
+ii->ii_BrokenHotChain   = false;
+ii->ii_ParallelWorkers  = 0;
+ii->ii_Am               = btree_am_oid;
+ii->ii_AmCache          = NULL;
+ii->ii_Context          = CurrentMemoryContext;
 
-        for (int i = 0; i < nattrs; i++)
-        {
-            opcids[i]  = index->rd_opfamily[i]; /* reuse parent opfamilies */
-            colopts[i] = 0;
-            colnames   = lappend(colnames,
-                                 makeString(NameStr(
-                                     TupleDescAttr(RelationGetDescr(index), i)
-                                         ->attname)));
-        }
+Oid  *opcids     = (Oid *)   palloc(nattrs * sizeof(Oid));
+Oid  *collations = (Oid *)   palloc(nattrs * sizeof(Oid));
+int16 *colopts   = (int16 *) palloc0(nattrs * sizeof(int16));
+List *colnames   = NIL;
 
-        new_index_oid = index_create(
-            heap,
-            name,
-            InvalidOid,         /* let system assign OID */
-            InvalidOid,         /* no parent index */
-            InvalidOid,         /* no parent constraint */
-            InvalidRelFileNumber,
-            ii,
-            colnames,
-            btree_am_oid,
-            index->rd_rel->reltablespace,
-            collations,
-            opcids,
-            NULL,               /* no opclass options */
-            colopts,
-            NULL,               /* no stat targets */
-            (Datum) 0,          /* no reloptions */
-            INDEX_CREATE_SKIP_BUILD,
-            0,                  /* no constraint flags */
-            false,              /* allow_system_table_mods */
-            true,               /* is_internal */
-            NULL                /* no constraintId out */
-        );
 
+Datum         *opclass_options = (Datum *) palloc0(nattrs * sizeof(Datum));
+
+NullableDatum *stattargets     = (NullableDatum *) palloc0(nattrs * sizeof(NullableDatum));
+for (int i = 0; i < nattrs; i++)
+    stattargets[i].isnull = true;  /* default stats target for every column */
+
+for (int i = 0; i < nattrs; i++)
+{
+    Form_pg_attribute attr = TupleDescAttr(RelationGetDescr(index), i);
+    opcids[i]     = GetDefaultOpClass(attr->atttypid, btree_am_oid);
+    collations[i] = attr->attcollation;
+    colnames      = lappend(colnames, makeString(NameStr(attr->attname)));
+
+    if (!OidIsValid(opcids[i]))
+        elog(ERROR,
+             "lsmtree: no default btree opclass for column %d type %u",
+             i, attr->atttypid);
+}
+
+elog(LOG, "lsm_create_level_rel: calling index_create, nattrs=%d opcids[0]=%u",
+     nattrs, opcids[0]);
+    new_index_oid = index_create(
+        heap,                       /* heapRelation */
+        name,                       /* indexRelationName */
+        InvalidOid,                 /* indexRelationId — let system assign */
+        InvalidOid,                 /* parentIndexRelid */
+        InvalidOid,                 /* parentConstraintId */
+        InvalidRelFileNumber,       /* relFileNumber */
+        ii,                         /* indexInfo */
+        colnames,                   /* indexColNames */
+        btree_am_oid,               /* accessMethodId */
+        index->rd_rel->reltablespace, /* tableSpaceId */
+        collations,                 /* collationIds */
+        opcids,                     /* opclassIds */
+        opclass_options,            /* opclassOptions */
+        colopts,                    /* coloptions */
+        stattargets,                /* stattargets — new in PG19, pass NULL */
+        (Datum) 0,                  /* reloptions */
+        INDEX_CREATE_SKIP_BUILD , /* flags */
+        0,                          /* constr_flags */
+        false,                      /* allow_system_table_mods */
+        false,                      /* is_internal */
+        NULL                        /* constraintId */
+    );
+        elog(LOG, "lsm_create_level_rel: index_create returned %u", new_index_oid);
         pfree(opcids);
         pfree(colopts);
     }

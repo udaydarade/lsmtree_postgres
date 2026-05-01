@@ -2,10 +2,20 @@
 -- Register the LSM tree access method and associated monitoring functions.
 --
 -- Install:
---   psql -U postgres -f sql/lsm--1.0.sql
+--   psql -p 5374 -d testdb -f src/backend/access/lsmtree/lsm--1.0.sql
 --
 -- Usage:
 --   CREATE INDEX idx_name ON my_table USING lsm (column);
+
+-- =========================================================================
+-- 0. Clean up any previous (failed) registration attempt
+-- =========================================================================
+DROP VIEW  IF EXISTS pg_lsm_index_stats CASCADE;
+DROP FUNCTION IF EXISTS pg_lsm_stats(oid) CASCADE;
+DROP FUNCTION IF EXISTS pg_lsm_force_compact(oid) CASCADE;
+DROP ACCESS METHOD IF EXISTS lsm CASCADE;
+DROP FUNCTION IF EXISTS pg_catalog.lsmhandler(internal) CASCADE;
+
 
 -- =========================================================================
 -- 1. Register the access method
@@ -13,7 +23,7 @@
 
 CREATE OR REPLACE FUNCTION pg_catalog.lsmhandler(internal)
     RETURNS index_am_handler
-    AS 'postgres'
+    AS '$libdir/lsmtree'          -- shared library built from lsmtree.c
     LANGUAGE C;
 
 CREATE ACCESS METHOD lsm
@@ -25,8 +35,12 @@ COMMENT ON ACCESS METHOD lsm IS
 
 
 -- =========================================================================
--- 2. Operator class: reuse all B-tree operator classes
---    (LSM levels are real B-trees; same comparison semantics)
+-- 2. Operator classes
+--
+-- Each LSM level is a real B-tree, so we reuse btree comparison semantics.
+-- We register only support functions 1 (comparison) and 2 (sort support).
+-- We do NOT register function 3 (in_range — requires 5 args, not implemented)
+-- or function 4 (btequalimage — only needed for index deduplication).
 -- =========================================================================
 
 -- int4
@@ -38,10 +52,9 @@ CREATE OPERATOR CLASS lsm_int4_ops
         OPERATOR 4 >= ,
         OPERATOR 5 >  ,
         FUNCTION 1 btint4cmp(int4, int4),
-        FUNCTION 2 btint4sortsupport(internal),
-        FUNCTION 3 btequalimage(oid);
+        FUNCTION 2 btint4sortsupport(internal);
 
--- int8
+-- int8  (bigint)
 CREATE OPERATOR CLASS lsm_int8_ops
     DEFAULT FOR TYPE int8 USING lsm AS
         OPERATOR 1 <  ,
@@ -50,8 +63,7 @@ CREATE OPERATOR CLASS lsm_int8_ops
         OPERATOR 4 >= ,
         OPERATOR 5 >  ,
         FUNCTION 1 btint8cmp(int8, int8),
-        FUNCTION 2 btint8sortsupport(internal),
-        FUNCTION 3 btequalimage(oid);
+        FUNCTION 2 btint8sortsupport(internal);
 
 -- text
 CREATE OPERATOR CLASS lsm_text_ops
@@ -62,8 +74,7 @@ CREATE OPERATOR CLASS lsm_text_ops
         OPERATOR 4 >= (text, text),
         OPERATOR 5 >  (text, text),
         FUNCTION 1 bttextcmp(text, text),
-        FUNCTION 2 bttextsortsupport(internal),
-        FUNCTION 3 btequalimage(oid);
+        FUNCTION 2 bttextsortsupport(internal);
 
 -- float8
 CREATE OPERATOR CLASS lsm_float8_ops
@@ -74,8 +85,7 @@ CREATE OPERATOR CLASS lsm_float8_ops
         OPERATOR 4 >= ,
         OPERATOR 5 >  ,
         FUNCTION 1 btfloat8cmp(float8, float8),
-        FUNCTION 2 btfloat8sortsupport(internal),
-        FUNCTION 3 btequalimage(oid);
+        FUNCTION 2 btfloat8sortsupport(internal);
 
 -- timestamp
 CREATE OPERATOR CLASS lsm_timestamp_ops
@@ -86,15 +96,15 @@ CREATE OPERATOR CLASS lsm_timestamp_ops
         OPERATOR 4 >= ,
         OPERATOR 5 >  ,
         FUNCTION 1 timestamp_cmp(timestamp, timestamp),
-        FUNCTION 2 timestamp_sortsupport(internal),
-        FUNCTION 3 btequalimage(oid);
+        FUNCTION 2 timestamp_sortsupport(internal);
 
 
 -- =========================================================================
--- 3. Monitoring view  [BONUS]
+-- 3. Monitoring function and view  [BONUS]
 -- =========================================================================
 
-CREATE OR REPLACE FUNCTION pg_lsm_stats(index_oid oid,
+CREATE OR REPLACE FUNCTION pg_lsm_stats(
+    index_oid     oid,
     OUT level         int,
     OUT num_entries   bigint,
     OUT max_entries   bigint,
@@ -105,12 +115,11 @@ CREATE OR REPLACE FUNCTION pg_lsm_stats(index_oid oid,
 )
 RETURNS SETOF record
 LANGUAGE C STRICT
-AS 'postgres', 'pg_lsm_stats';
+AS '$libdir/lsmtree', 'pg_lsm_stats';
 
 COMMENT ON FUNCTION pg_lsm_stats(oid) IS
     'Return per-level statistics for an LSM index';
 
--- Convenience view across all LSM indexes
 CREATE VIEW pg_lsm_index_stats AS
     SELECT
         c.relname                           AS index_name,
@@ -140,7 +149,7 @@ COMMENT ON VIEW pg_lsm_index_stats IS
 CREATE OR REPLACE FUNCTION pg_lsm_force_compact(index_oid oid)
     RETURNS void
     LANGUAGE C STRICT
-    AS 'postgres', 'pg_lsm_force_compact';
+    AS '$libdir/lsmtree', 'pg_lsm_force_compact';
 
 COMMENT ON FUNCTION pg_lsm_force_compact(oid) IS
     'Force an immediate full compaction of all levels in the LSM index';
@@ -152,12 +161,13 @@ COMMENT ON FUNCTION pg_lsm_force_compact(oid) IS
 
 DO $$
 BEGIN
-    -- Create a test table and LSM index to verify registration worked
     CREATE TEMP TABLE _lsm_test (id int, val text);
     CREATE INDEX ON _lsm_test USING lsm (id);
     INSERT INTO _lsm_test SELECT g, 'value_' || g FROM generate_series(1,100) g;
     PERFORM * FROM _lsm_test WHERE id = 42;
     DROP TABLE _lsm_test;
     RAISE NOTICE 'LSM access method registered and tested successfully';
+EXCEPTION WHEN OTHERS THEN
+    RAISE EXCEPTION 'LSM sanity test failed: %', SQLERRM;
 END;
 $$;

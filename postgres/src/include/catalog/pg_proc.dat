@@ -935,7 +935,7 @@
   proname => 'brinhandler', provolatile => 'v',
   prorettype => 'index_am_handler', proargtypes => 'internal',
   prosrc => 'brinhandler' },
-{ oid => '4101', descr => 'lsm index access method handler',
+{ oid => '9465', descr => 'lsm index access method handler',
   proname => 'lsmhandler', provolatile => 'v',
   prorettype => 'index_am_handler', proargtypes => 'internal',
   prosrc => 'lsmhandler' },

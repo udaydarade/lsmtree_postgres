@@ -207,7 +207,7 @@ lsm_maybe_compact(Relation index, LsmState *state, int level)
      */
     if (state->level_rels[level] != NULL)
     {
-        relation_close(state->level_rels[level], NoLock);
+        index_close(state->level_rels[level], NoLock);
         state->level_rels[level] = NULL;
     }
     lsm_drop_level_rel(index, level);
